@@ -58,7 +58,6 @@ HEALTH_WORKER_STALE_MS=5000
 SCREENSHOT_CAPTURE_ROUTE_PATH=/screenshots/capture
 SCREENSHOT_FILES_ROUTE_PATH=/screenshots/files
 SCREENSHOT_DIR=.\data\screenshots
-PUBLIC_BASE_URL=https://dfda-2804-5f4-c032-865b-b039-90d7-6459-ffae.ngrok-free.app
 ```
 
 Notas:
