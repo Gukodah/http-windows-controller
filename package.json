@@ -1,0 +1,23 @@
+{
+  "name": "http-windows-controller",
+  "version": "1.0.0",
+  "description": "API HTTP local com fila de jobs, worker PowerShell separado, logs paginados e uploads grandes via multipart.",
+  "private": true,
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/run-all.js",
+    "start:api": "node src/server.js",
+    "start:worker": "node src/worker.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.0",
+    "express": "^5.2.1",
+    "multer": "^2.1.1",
+    "sqlite": "^5.1.1",
+    "sqlite3": "^6.0.1",
+    "uuid": "^13.0.0"
+  }
+}
