@@ -9,7 +9,7 @@ const JOBS_ROUTE_PATH = '/jobs';
 const HEALTH_ROUTE_PATH = process.env.HEALTH_ROUTE_PATH || '/health';
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 8769);
-const MAX_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 14_400_000;
 const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '16mb';
 const MAX_UPLOAD_FILE_SIZE = parsePositiveInteger(
   process.env.MAX_UPLOAD_FILE_SIZE_BYTES,
