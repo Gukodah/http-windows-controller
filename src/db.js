@@ -9,6 +9,7 @@ const sqlite3 = require('sqlite3');
 const { JOB_DB_PATH } = require('./config');
 
 let dbPromise;
+let writeQueue = Promise.resolve();
 
 async function initializeDatabase() {
   return getDb();
@@ -117,12 +118,9 @@ async function createJob({
   idempotencyKey,
   requestHash
 }) {
-  const db = await getDb();
   const createdAt = nowIso();
 
-  await db.exec('BEGIN IMMEDIATE TRANSACTION');
-
-  try {
+  const transactionResult = await withImmediateTransaction(async (db) => {
     if (idempotencyKey) {
       const existingKey = await db.get(
         `
@@ -135,8 +133,6 @@ async function createJob({
       );
 
       if (existingKey) {
-        await db.exec('COMMIT');
-
         if (existingKey.request_hash !== requestHash) {
           throw createError(
             409,
@@ -216,11 +212,10 @@ async function createJob({
         createdAt
       );
     }
+  });
 
-    await db.exec('COMMIT');
-  } catch (error) {
-    await rollback(db);
-    throw error;
+  if (transactionResult) {
+    return transactionResult;
   }
 
   return {
@@ -275,12 +270,8 @@ async function listJobFiles(jobId) {
 }
 
 async function claimNextQueuedJob(workerId) {
-  const db = await getDb();
-
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    await db.exec('BEGIN IMMEDIATE TRANSACTION');
-
-    try {
+    const queuedJobId = await withImmediateTransaction(async (db) => {
       const queuedJob = await db.get(
         `
           SELECT job_id
@@ -292,7 +283,6 @@ async function claimNextQueuedJob(workerId) {
       );
 
       if (!queuedJob) {
-        await db.exec('COMMIT');
         return null;
       }
 
@@ -311,16 +301,19 @@ async function claimNextQueuedJob(workerId) {
         queuedJob.job_id
       );
 
-      await db.exec('COMMIT');
-
       if (!updateResult.changes) {
-        continue;
+        return undefined;
       }
 
-      return getJobExecutionDetails(queuedJob.job_id);
-    } catch (error) {
-      await rollback(db);
-      throw error;
+      return queuedJob.job_id;
+    });
+
+    if (queuedJobId === null) {
+      return null;
+    }
+
+    if (queuedJobId) {
+      return getJobExecutionDetails(queuedJobId);
     }
   }
 
@@ -345,12 +338,9 @@ async function appendJobLogLines(jobId, stream, lines) {
     return;
   }
 
-  const db = await getDb();
   const counterColumn = stream === 'stdout' ? 'stdout_line_count' : 'stderr_line_count';
 
-  await db.exec('BEGIN IMMEDIATE TRANSACTION');
-
-  try {
+  await withImmediateTransaction(async (db) => {
     const job = await db.get(
       `
         SELECT stdout_line_count, stderr_line_count
@@ -361,7 +351,6 @@ async function appendJobLogLines(jobId, stream, lines) {
     );
 
     if (!job) {
-      await db.exec('COMMIT');
       return;
     }
 
@@ -387,12 +376,7 @@ async function appendJobLogLines(jobId, stream, lines) {
       startingOffset + lines.length,
       jobId
     );
-
-    await db.exec('COMMIT');
-  } catch (error) {
-    await rollback(db);
-    throw error;
-  }
+  });
 }
 
 async function getJobLogsPage(jobId, stream, offset, limit) {
@@ -432,7 +416,6 @@ async function getJobLogsPage(jobId, stream, offset, limit) {
 }
 
 async function cancelJob(jobId) {
-  const db = await getDb();
   const current = await getJobById(jobId);
 
   if (!current) {
@@ -443,31 +426,33 @@ async function cancelJob(jobId) {
     return current;
   }
 
-  if (current.status === 'queued') {
-    await db.run(
-      `
-        UPDATE jobs
-        SET
-          status = 'canceled',
-          cancel_requested = 1,
-          finished_at = ?
-        WHERE job_id = ?
-      `,
-      nowIso(),
-      jobId
-    );
-  } else {
-    await db.run(
-      `
-        UPDATE jobs
-        SET
-          status = 'canceled',
-          cancel_requested = 1
-        WHERE job_id = ?
-      `,
-      jobId
-    );
-  }
+  await withWriteLock(async (db) => {
+    if (current.status === 'queued') {
+      await db.run(
+        `
+          UPDATE jobs
+          SET
+            status = 'canceled',
+            cancel_requested = 1,
+            finished_at = ?
+          WHERE job_id = ?
+        `,
+        nowIso(),
+        jobId
+      );
+    } else {
+      await db.run(
+        `
+          UPDATE jobs
+          SET
+            status = 'canceled',
+            cancel_requested = 1
+          WHERE job_id = ?
+        `,
+        jobId
+      );
+    }
+  });
 
   return getJobById(jobId);
 }
@@ -491,28 +476,28 @@ async function isJobCancellationRequested(jobId) {
 }
 
 async function finishJob(jobId, result) {
-  const db = await getDb();
-
-  await db.run(
-    `
-      UPDATE jobs
-      SET
-        status = ?,
-        exit_code = ?,
-        timed_out = ?,
-        finished_at = ?,
-        error_message = COALESCE(?, error_message),
-        cancel_requested = CASE WHEN ? = 'canceled' THEN 1 ELSE cancel_requested END
-      WHERE job_id = ?
-    `,
-    result.status,
-    result.exitCode,
-    result.timedOut ? 1 : 0,
-    nowIso(),
-    result.errorMessage || null,
-    result.status,
-    jobId
-  );
+  await withWriteLock(async (db) => {
+    await db.run(
+      `
+        UPDATE jobs
+        SET
+          status = ?,
+          exit_code = ?,
+          timed_out = ?,
+          finished_at = ?,
+          error_message = COALESCE(?, error_message),
+          cancel_requested = CASE WHEN ? = 'canceled' THEN 1 ELSE cancel_requested END
+        WHERE job_id = ?
+      `,
+      result.status,
+      result.exitCode,
+      result.timedOut ? 1 : 0,
+      nowIso(),
+      result.errorMessage || null,
+      result.status,
+      jobId
+    );
+  });
 
   return getJobById(jobId);
 }
@@ -525,71 +510,72 @@ async function upsertWorkerHeartbeat({
   startedAt,
   lastSeenAt
 }) {
-  const db = await getDb();
-
-  await db.run(
-    `
-      INSERT INTO worker_heartbeats (
-        worker_id,
-        pid,
-        hostname,
-        status,
-        started_at,
-        last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(worker_id) DO UPDATE SET
-        pid = excluded.pid,
-        hostname = excluded.hostname,
-        status = excluded.status,
-        started_at = excluded.started_at,
-        last_seen_at = excluded.last_seen_at
-    `,
-    workerId,
-    pid,
-    hostname,
-    status,
-    startedAt,
-    lastSeenAt
-  );
+  await withWriteLock(async (db) => {
+    await db.run(
+      `
+        INSERT INTO worker_heartbeats (
+          worker_id,
+          pid,
+          hostname,
+          status,
+          started_at,
+          last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(worker_id) DO UPDATE SET
+          pid = excluded.pid,
+          hostname = excluded.hostname,
+          status = excluded.status,
+          started_at = excluded.started_at,
+          last_seen_at = excluded.last_seen_at
+      `,
+      workerId,
+      pid,
+      hostname,
+      status,
+      startedAt,
+      lastSeenAt
+    );
+  });
 }
 
 async function markWorkerStopped(workerId) {
-  const db = await getDb();
-
-  await db.run(
-    `
-      UPDATE worker_heartbeats
-      SET
-        status = 'stopped',
-        last_seen_at = ?
-      WHERE worker_id = ?
-    `,
-    nowIso(),
-    workerId
-  );
+  await withWriteLock(async (db) => {
+    await db.run(
+      `
+        UPDATE worker_heartbeats
+        SET
+          status = 'stopped',
+          last_seen_at = ?
+        WHERE worker_id = ?
+      `,
+      nowIso(),
+      workerId
+    );
+  });
 }
 
 async function markInFlightJobsAfterWorkerRestart() {
-  const db = await getDb();
   const finishedAt = nowIso();
 
-  await db.run(
-    `
-      UPDATE jobs
-      SET
-        status = CASE
-          WHEN cancel_requested = 1 OR status = 'canceled' THEN 'canceled'
-          ELSE 'failed'
-        END,
-        finished_at = ?,
-        error_message = CASE
-          WHEN cancel_requested = 1 OR status = 'canceled' THEN error_message
-          ELSE COALESCE(error_message, 'Worker reiniciado durante a execucao.')
-        END
-      WHERE finished_at IS NULL AND started_at IS NOT NULL AND status IN ('running', 'canceled')
-    `,
-    finishedAt
-  );
+  await withWriteLock(async (db) => {
+    await db.run(
+      `
+        UPDATE jobs
+        SET
+          status = CASE
+            WHEN cancel_requested = 1 OR status = 'canceled' THEN 'canceled'
+            ELSE 'failed'
+          END,
+          finished_at = ?,
+          error_message = CASE
+            WHEN cancel_requested = 1 OR status = 'canceled' THEN error_message
+            ELSE COALESCE(error_message, 'Worker reiniciado durante a execucao.')
+          END
+        WHERE finished_at IS NULL AND started_at IS NOT NULL AND status IN ('running', 'canceled')
+      `,
+      finishedAt
+    );
+  });
 }
 
 async function getJobStatusCounts() {
@@ -721,6 +707,31 @@ async function rollback(db) {
   } catch {
     // Ignore rollback failures after aborted transactions.
   }
+}
+
+function withWriteLock(callback) {
+  const operation = writeQueue.then(async () => {
+    const db = await getDb();
+    return callback(db);
+  });
+
+  writeQueue = operation.catch(() => {});
+  return operation;
+}
+
+function withImmediateTransaction(callback) {
+  return withWriteLock(async (db) => {
+    await db.exec('BEGIN IMMEDIATE TRANSACTION');
+
+    try {
+      const result = await callback(db);
+      await db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      await rollback(db);
+      throw error;
+    }
+  });
 }
 
 function nowIso() {
